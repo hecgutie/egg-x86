@@ -4,10 +4,21 @@
 #include <math.h>
 #include <string.h>
 #include <time.h>
-#include <malloc.h>     // Para _aligned_malloc en Windows
 #include <emmintrin.h>  // SSE2
 #include <smmintrin.h>  // SSE4.1
 #include <omp.h>        // OpenMP para paralelización
+
+// Macros para memoria alineada multiplataforma
+#ifdef _MSC_VER
+    // MSVC en Windows
+    #include <malloc.h>
+    #define aligned_alloc_portable(alignment, size) _aligned_malloc(size, alignment)
+    #define aligned_free_portable(ptr) _aligned_free(ptr)
+#else
+    // GCC/MinGW/Clang - usar aligned_alloc estándar C11 o memalign
+    #define aligned_alloc_portable(alignment, size) aligned_alloc(alignment, size)
+    #define aligned_free_portable(ptr) free(ptr)
+#endif
 
 // --- Configuration [cite: 275, 277, 288] ---
 #define VOCAB_SIZE 256        // Byte-level tokenization
@@ -382,8 +393,8 @@ void update_matrix(
         int8_t A_temp[MAX_MATRIX_DIM];
         int8_t B_temp[MAX_MATRIX_DIM];
         
-        gen_noise_vector_neon(&rng, A_temp, rows);
-        gen_noise_vector_neon(&rng, B_temp, cols);
+        gen_noise_vector_sse(&rng, A_temp, rows);
+        gen_noise_vector_sse(&rng, B_temp, cols);
 
         if (f == 0) {
             for(int r=0; r<rows; r++) A_T[r][p] = 0;
@@ -518,8 +529,8 @@ int main() {
     printf("Loaded dataset: %ld bytes\n", ds.length);
 
     EggModel *model;
-    // Windows: usar _aligned_malloc en lugar de posix_memalign
-    model = (EggModel*)_aligned_malloc(sizeof(EggModel), 16);
+    // Usar macro multiplataforma para memoria alineada
+    model = (EggModel*)aligned_alloc_portable(16, sizeof(EggModel));
     memset(model, 0, sizeof(EggModel));
 
     uint32_t init_rng = 42;
@@ -549,8 +560,8 @@ int main() {
     int *pair_fitnesses = (int*)malloc((POPULATION_SIZE/2) * sizeof(int));
     int8_t *logits = (int8_t*)malloc(VOCAB_SIZE);
     
-    // Persistent States - Windows: usar _aligned_malloc
-    RecurrentState *pop_states = (RecurrentState*)_aligned_malloc(POPULATION_SIZE * sizeof(RecurrentState), 16);
+    // Persistent States - usar macro multiplataforma
+    RecurrentState *pop_states = (RecurrentState*)aligned_alloc_portable(16, POPULATION_SIZE * sizeof(RecurrentState));
     RecurrentState main_state;
     memset(pop_states, 0, POPULATION_SIZE * sizeof(RecurrentState));
     memset(&main_state, 0, sizeof(RecurrentState));
@@ -617,9 +628,9 @@ int main() {
 
     printf("Training Done.\n");
     free(ds.data); 
-    _aligned_free(model);  // Windows: liberar memoria alineada
+    aligned_free_portable(model);  // Liberar memoria alineada
     free(logits); 
     free(pair_fitnesses);
-    _aligned_free(pop_states);  // Windows: liberar memoria alineada
+    aligned_free_portable(pop_states);  // Liberar memoria alineada
     return 0;
 }
