@@ -24,8 +24,8 @@
 #define VOCAB_SIZE 256        // Byte-level tokenization
 #define HIDDEN_DIM 512        // Model width
 #define N_LAYERS 4            // Number of layers
-#define SEQ_LEN 4096            // Sequence length for BPTT (truncated)
-#define POPULATION_SIZE 128    // Number of perturbations per step
+#define SEQ_LEN 512           // Sequence length for BPTT (reduced for testing)
+#define POPULATION_SIZE 128   // Number of perturbations per step
 #define BATCH_SIZE 8          // Parallel streams
 #define FIXED_POINT 4         // 4 bits for fractional part
 #define SIGMA_SHIFT 4         // Noise scale (bitwise shift)
@@ -115,8 +115,9 @@ void matmul_perturbed(
     int shift
 ) {
     // 1. Generate Noise Vectors A and B
-    int8_t A[rows];
-    int8_t B[cols];
+    // Usar buffers estáticos para evitar problemas con VLA
+    static int8_t A[MAX_MATRIX_DIM];
+    static int8_t B[MAX_MATRIX_DIM];
     
     uint32_t rng = layer_seed;
     gen_noise_vector_sse(&rng, A, rows);
@@ -525,6 +526,13 @@ Dataset load_data(const char *filename) {
 int main() {
     srand(time(NULL));
     init_tables();
+    
+    // Configurar OpenMP para evitar sobrecarga
+    int num_threads = omp_get_max_threads();
+    if (num_threads > 8) num_threads = 8;  // Limitar a 8 threads
+    omp_set_num_threads(num_threads);
+    printf("Using %d OpenMP threads\n", num_threads);
+    
     Dataset ds = load_data("input.txt");
     printf("Loaded dataset: %ld bytes\n", ds.length);
 
@@ -590,26 +598,36 @@ int main() {
             double tps = (elapsed_sec > 0) ? (double)total_tokens / elapsed_sec : 0.0;
             // Loss is accumulated fixed point. Divide by SEQ_LEN to get average per token, then by 2^FIXED_POINT
             printf("Step %ld/%ld | Loss: %.4f | Tok/s: %.2f\n", step, max_steps, (double)loss_val / (SEQ_LEN * (1 << FIXED_POINT)), tps);
+            fflush(stdout);  // Forzar salida inmediata
         }
-
-    // OpenMP parallel for (reemplaza dispatch_apply de macOS)
-    #pragma omp parallel for schedule(dynamic)
-    for(int p_idx = 0; p_idx < POPULATION_SIZE / 2; p_idx++) {
-        uint32_t p_seed = step_seed + (uint32_t)p_idx;
-        int8_t local_logits[VOCAB_SIZE];
-        int32_t loss_pos = 0, loss_neg = 0;
         
-        // Multi-stream: Distribute pairs across the dataset
-        long stride = ds.length / (POPULATION_SIZE / 2);
-        long stream_idx = (start_idx + (p_idx * stride)) % (ds.length - SEQ_LEN);
+        // Debug: mostrar progreso antes del parallel for
+        if(step % 10 == 0) printf("Starting parallel population evaluation...\n");
 
-        forward_pass(model, &ds.data[stream_idx], &ds.data[stream_idx+1], SEQ_LEN, local_logits, &loss_pos, p_seed, 1, &pop_states[p_idx*2]);
-        forward_pass(model, &ds.data[stream_idx], &ds.data[stream_idx+1], SEQ_LEN, local_logits, &loss_neg, p_seed, -1, &pop_states[p_idx*2+1]);
+        // OpenMP parallel for (reemplaza dispatch_apply de macOS)
+        #pragma omp parallel for schedule(dynamic) private(p_idx)
+        for(int p_idx = 0; p_idx < POPULATION_SIZE / 2; p_idx++) {
+            uint32_t p_seed = step_seed + (uint32_t)p_idx;
+            int8_t local_logits[VOCAB_SIZE];
+            int32_t loss_pos = 0, loss_neg = 0;
+            
+            // Multi-stream: Distribute pairs across the dataset
+            long stride = ds.length / (POPULATION_SIZE / 2);
+            long stream_idx = (start_idx + (p_idx * stride)) % (ds.length - SEQ_LEN);
 
-        if (loss_pos < loss_neg) pair_fitnesses[p_idx] = 1;
-        else if (loss_neg < loss_pos) pair_fitnesses[p_idx] = -1;
-        else pair_fitnesses[p_idx] = 0;
-    }
+            forward_pass(model, &ds.data[stream_idx], &ds.data[stream_idx+1], SEQ_LEN, local_logits, &loss_pos, p_seed, 1, &pop_states[p_idx*2]);
+            forward_pass(model, &ds.data[stream_idx], &ds.data[stream_idx+1], SEQ_LEN, local_logits, &loss_neg, p_seed, -1, &pop_states[p_idx*2+1]);
+
+            if (loss_pos < loss_neg) pair_fitnesses[p_idx] = 1;
+            else if (loss_neg < loss_pos) pair_fitnesses[p_idx] = -1;
+            else pair_fitnesses[p_idx] = 0;
+        }
+        
+        // Debug: confirmar que terminó el parallel for
+        if(step % 10 == 0) {
+            printf("Population evaluation complete. Updating weights...\n");
+            fflush(stdout);
+        }
 
         for(int l=0; l<N_LAYERS; l++) {
             uint32_t l_seed = step_seed + (l * 100);
