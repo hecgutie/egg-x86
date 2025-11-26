@@ -605,7 +605,7 @@ int main() {
         if(step % 10 == 0) printf("Starting parallel population evaluation...\n");
 
         // OpenMP parallel for (reemplaza dispatch_apply de macOS)
-        #pragma omp parallel for schedule(dynamic) private(p_idx)
+        #pragma omp parallel for schedule(dynamic)
         for(int p_idx = 0; p_idx < POPULATION_SIZE / 2; p_idx++) {
             uint32_t p_seed = step_seed + (uint32_t)p_idx;
             int8_t local_logits[VOCAB_SIZE];
